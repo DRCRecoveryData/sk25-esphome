@@ -1,0 +1,262 @@
+#version 1
+# SK-25 — BAN PRO DO ME (khong phai ban production).
+# = drapow_sk25.yaml (ban dang chay, 23/12 18:33) + khoi do dien nang de ket luan
+#   "ban nay co IC do dien khong". Build/nap nhu ban thuong:
+#     cd /c/sk25 && MSYS_NO_PATHCONV=1 py -3 -m esphome compile meter_probe.yaml
+#     cd /c/sk25 && MSYS_NO_PATHCONV=1 py -3 flash_sk25.py
+#   Doc ket qua:
+#     cd /c/sk25 && py -3 read_meter.py 6
+#
+# ---- CO SO CHAN (doc truc tiep tu LibreTiny: platforms/libretiny/boards/variants/cb2s.h) ----
+#   CB2S chi co 11 GPIOdua ra pad: P0 P1 P6 P7 P8 P10 P11 P21 P23 P24 P26
+#   UART1: RX = P10, TX = P11        (P11 la duong serial boot/log -> ban probe KHONG cap TX o day)
+#   UART2: RX = P1,  TX = P0         (dong thoi la I2C2 SDA/SCL)
+#   ADC  : chi CO MOT chan duy nhat = P23 (NUM_ANALOG_INPUTS = 1) -> P23 dang la LED nut bam
+#   -> Nghia la: khong the do dien ap/dong bang ADC thuan tuy. Muon do thi BAN PHAN PHAI co
+#      IC do dien ngoai vi (HLW8032 / HLW8012 / CSE7766 / BL0942 / BL0940) noi voi module.
+#      Cac chip do tung phat khung 4800 8N1 tren RX -> mo 2 duong RX va lang nghe la phat hien
+#      nhanh nhat, khong han, khong do them moi.
+#
+# ---- CACH DOC KET QUA ----
+#   * Neu PCB co IC do dien va no dang phat: trong log see "uart.debug ... RX: 55 AA .." hoac
+#     "ea db .." (BL0942) hoac "81 54 .." (HLW8032), va sensor Voltage/Current/Power cua
+#     dung ten chip ay se co gia tri that. Cac driver khac im lang (NaN) la binh thuong.
+#   * Neu khong co bat ky byte RX nao tren P10 lan P11/P1 va khong co gia tri nao -> ban SK-25
+#     khong co phan cud do dien. Khi do muon do phai noI them module do (mains - nguy hiem)
+#     hoac dung o cam co do dien rieng.
+#
+# Ghi chu an toan: ban probe van giu nguyen 4 relay RESTORE_DEFAULT_ON, API/OTA/UI nhu ban goc,
+# nen nap xong thiet bi van dung duoc nhu cu. Nap nguoc lai ban goc: py -3 flash_sk25.py sau khi
+# compile lai drapow_sk25.yaml.
+
+esphome:
+  name: "ldnio-probe"
+  friendly_name: LDNIO Probe
+  on_boot:
+    priority: -100
+    then:
+      - logger.log: "SK25 METER PROBE boot: UART2 rx=P1 tx=P0, UART1 rx=P10, debug on"
+
+bk72xx:
+  board: cb2s
+
+logger:
+  level: DEBUG
+  baud_rate: 115200
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  power_save_mode: none
+  manual_ip:
+    static_ip: 192.168.1.2
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+  ap:
+    ssid: "Ldnio-Power-Strip"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  log: false
+  css_url: ""
+  js_url: ""
+  css_include: sk25_web.css
+  js_include: sk25_web.js
+
+mdns:
+
+debug:
+  update_interval: 30s
+
+# ============ KHOI PROBE: 2 duong UART lang nghe mach do dien ============
+# LUU Y schema ESPHome 2026.11.3 (doc truc tiep trong *_/sensor.py, FINAL_VALIDATE_SCHEMA):
+#   hlw8032 : 4800, 8E1 (parity EVEN), chi can RX
+#   cse7766 : 4800, 8E1 (parity EVEN), chi can RX
+#   bl0940  : 4800, 8N1 (parity NONE), can RX + TX
+#   bl0942  : 4800 8N1 (khong ep parity trong schema, can TX de poll)
+#   cse7761 : 38400, 8E1, RX + TX  -> KHONG the chung bus voi 4 cai tren, bo riêng ben duoi
+# => mot bus chi co mot parity, nen tach: bus_a = 8E1 (HLW8032/CSE7766), bus_b = 8N1 (BL0942/BL0940)
+uart:
+  - id: bus_a
+    # UART2: RX = P1, TX = P0 (P0/P1 con trong tren board nay)
+    tx_pin: P0
+    rx_pin: P1
+    baud_rate: 4800
+    parity: EVEN
+    stop_bits: 1
+    debug:
+      debug_prefix: "A"
+  - id: bus_b
+    # UART1: RX = P10, TX = P11
+    tx_pin: P11
+    rx_pin: P10
+    baud_rate: 4800
+    parity: NONE
+    stop_bits: 1
+    debug:
+      debug_prefix: "B"
+
+sensor:
+  # ESPHome moi bus UART chi nhan DUNG MOT thiet bi do dien (uart.final_validate_device_schema),
+  # nen moi cong dat mot driver. Neu log ra hex ma driver khong giai duoc -> doi platform
+  # ngay tren bus do (giu nguyen baud/parity cua bus) roi build lai:
+  #   bus_a (8E1): hlw8032 | cse7766          (2 cai nay cung 4800 8E1, doi ten platform la xong)
+  #   bus_b (8N1): bl0942  | bl0940           (bl0940 doi 9600? -> giu 4800 nhu schema 2026.11.3)
+  # Neu chi can LANG NGHE thuan tuy (khong do driver): xoa block sensor va them
+  #   debug: {dummy_receiver: true} vao bus do.
+
+  # ---------- BUS A (P1/P0) - 4800 8E1 ----------
+  - platform: hlw8032
+    uart_id: bus_a
+    voltage: {name: "A HLW Voltage"}
+    current: {name: "A HLW Current"}
+    power: {name: "A HLW Power"}
+    power_factor: {name: "A HLW PF"}
+
+  # ---------- BUS B (P10/P11) - 4800 8N1 ----------
+  - platform: bl0942
+    uart_id: bus_b
+    update_interval: 10s
+    voltage: {name: "B BL0942 Voltage"}
+    current: {name: "B BL0942 Current"}
+    power: {name: "B BL0942 Power"}
+    frequency: {name: "B BL0942 Freq"}
+
+
+  # ---------- sensor nen ( nhu ban goc) ----------
+  - platform: uptime
+    name: Uptime
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+  - platform: debug
+    free:
+      name: Free Heap
+    block:
+      name: Largest Free Block
+    loop_time:
+      name: Loop Time
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: Reset Reason
+  - platform: libretiny
+    version:
+      name: LibreTiny Version
+  - platform: wifi_info
+    ip_address:
+      name: IP Address
+    ssid:
+      name: Connected SSID
+    bssid:
+      name: Connected BSSID
+
+switch:
+  - platform: gpio
+    id: switch_1
+    name: Relay 1
+    pin: P6
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: switch_2
+    name: Relay 2
+    pin: P7
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: switch_3
+    name: Relay 3
+    pin: P8
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: switch_4
+    name: Relay 4
+    pin: P26
+    restore_mode: RESTORE_DEFAULT_ON
+
+button:
+  - platform: restart
+    name: Restart
+  - platform: template
+    name: "Main Switch"
+    id: switch_all
+    on_press:
+      - script.execute: condition_toggle_script
+
+script:
+  - id: condition_toggle_script
+    mode: restart
+    then:
+      - if:
+          condition:
+            or:
+              - switch.is_on: switch_1
+              - switch.is_on: switch_2
+              - switch.is_on: switch_3
+              - switch.is_on: switch_4
+          then:
+            - switch.turn_off: switch_4
+            - delay: 80ms
+            - switch.turn_off: switch_3
+            - delay: 80ms
+            - switch.turn_off: switch_2
+            - delay: 80ms
+            - switch.turn_off: switch_1
+            - light.turn_off: button_led
+          else:
+            - switch.turn_on: switch_1
+            - delay: 80ms
+            - switch.turn_on: switch_2
+            - delay: 80ms
+            - switch.turn_on: switch_3
+            - delay: 80ms
+            - switch.turn_on: switch_4
+            - light.turn_on: button_led
+
+binary_sensor:
+  - platform: gpio
+    id: binary_switch_all
+    pin:
+      number: P24
+      inverted: true
+      mode: INPUT_PULLUP
+    on_click:
+      - min_length: 50ms
+        max_length: 350ms
+        then:
+          - script.execute: condition_toggle_script
+    internal: true
+  - platform: template
+    name: LED Status
+    id: led_status
+
+light:
+  - platform: status_led
+    name: "Button Led"
+    id: button_led
+    pin:
+      number: P23
+      inverted: false
+    on_turn_on:
+      - binary_sensor.template.publish:
+          id: led_status
+          state: ON
+    on_turn_off:
+      - binary_sensor.template.publish:
+          id: led_status
+          state: OFF
+    internal: true

@@ -1,0 +1,289 @@
+#version 1
+# SK-25 — BAN PROBE 4: khan giong probe 3 nhung CO KENH TU KIEM DINH (self-test).
+#
+# VAN DE: probe 3 dat pulse_counter len P0 P1 P10 P11 P21, tai da cam, ca 5 chan = 0.
+#   Hai kha nang:
+#     (A) board khong co mach do dien noi xung  -> ket luan "khong do duoc" la dung.
+#     (B) pulse_counter khong chay duoc tren BK7231N -> false negative, phai do lai.
+#   Probe 4 loai tru (B) bang 2 kenh tu kiem dinh, KHONG can noi them day nao:
+#     * KENH IRQ  : pulse_counter dat tren P24 = nut nguon cua strip. Bam nut 5-10 lan,
+#                   sensor "H P24 BTN" phai nhay (>0). No nhay => attachInterrupt / GPIO IRQ
+#                   tren BK7231N van bon, nen 5 chan im lang la im THAT.
+#     * KENH POLL : firmware tu tao xung vuong 2 Hz tren P23 (chan LED) roi doc lai bang
+#                   digital_read(), dem so lan doi trang thai. "S P23 CAL" phai dat ~240
+#                   edges/phut. Chung ca mach doc + dem chay.
+#
+#   Poll doc them P0 P1 P10 P11 P21 nen no phat hien duoc ca luu luoc cham tren duong
+#   UART/I2C (moi lan duong day doi muc = 1 edge), khong chi mach xung.
+#
+# Build/nap (duong dan moi, C:\sk25 da boc hoi):
+#   BASE=C:/Users/lab/AppData/Roaming/com.qoder.app.stable/remote-control/sessions/dd37ea1b023f04621c0c47cae11fd029/264333521ae1cae907ffb4bf/sk25
+#   cd "$BASE" && py -3 -m esphome compile meter_probe4.yaml
+#   cd "$BASE" && py -3 flash_sk25.py ".esphome/build/ldnio-probe4/.pioenvs/ldnio-probe4/firmware.bin" 192.168.1.2
+#   cd "$BASE" && py -3 read_probe4.py 90      # trong luc chay: BAM NUT NGUON 5-10 lan
+# Nap lai ban production sau khi do xong:
+#   cd "$BASE" && py -3 flash_sk25.py ".esphome/build/ldnio-power-strip/.pioenvs/ldnio-power-strip/firmware.bin" 192.168.1.2
+
+esphome:
+  name: "ldnio-probe4"
+  friendly_name: LDNIO Probe4
+  on_boot:
+    priority: -100
+    then:
+      - switch.turn_on: relay_1
+      - switch.turn_on: relay_2
+      - switch.turn_on: relay_3
+      - switch.turn_on: relay_4
+      - logger.log: "SK25 PROBE4: pulse_counter P0/P1/P10/P11/P21/P24 + poll edges + LED selftest (4 relay ON)"
+
+bk72xx:
+  board: cb2s
+
+logger:
+  level: DEBUG
+  baud_rate: 115200
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  power_save_mode: none
+  manual_ip:
+    static_ip: 192.168.1.2
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+  ap:
+    ssid: "Ldnio-Power-Strip"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  log: false
+  css_url: ""
+  js_url: ""
+
+mdns:
+
+debug:
+  update_interval: 30s
+
+globals:
+  - id: edges
+    type: 'uint32_t[7]'
+    restore_value: no
+    initial_value: '{0,0,0,0,0,0,0}'
+  - id: prevlvl
+    type: 'int8_t[7]'
+    restore_value: no
+    initial_value: '{-1,-1,-1,-1,-1,-1,-1}'
+  - id: pollln
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+interval:
+  # ---------- kenh tu kiem dinh 1: xung vuong 2 Hz tren P23 ----------
+  - interval: 250ms
+    then:
+      - lambda: |-
+          static bool s = false;
+          s = !s;
+          id(pin_p23).digital_write(s);
+
+  # ---------- kenh doc: poll muc 6 chan + dem lan bien ----------
+  - interval: 5ms
+    then:
+      - lambda: |-
+          int v[7] = {
+            id(pin_p0).digital_read(),
+            id(pin_p1).digital_read(),
+            id(pin_p10).digital_read(),
+            id(pin_p11).digital_read(),
+            id(pin_p21).digital_read(),
+            id(pin_p24).digital_read(),
+            id(pin_p23).digital_read()
+          };
+          for (int i = 0; i < 7; i++) {
+            if (id(prevlvl)[i] < 0) { id(prevlvl)[i] = (int8_t) v[i]; continue; }
+            if ((int8_t) v[i] != id(prevlvl)[i]) {
+              id(prevlvl)[i] = (int8_t) v[i];
+              id(edges)[i]++;
+            }
+          }
+          id(pollln)++;
+
+sensor:
+  # ---------- A. pulse_counter (IRQ) tren 6 chan ----------
+  - platform: pulse_counter
+    name: "H P0"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P0
+      id: pin_p0
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  - platform: pulse_counter
+    name: "H P1"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P1
+      id: pin_p1
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  - platform: pulse_counter
+    name: "H P10"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P10
+      id: pin_p10
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  - platform: pulse_counter
+    name: "H P11"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P11
+      id: pin_p11
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  - platform: pulse_counter
+    name: "H P21"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P21
+      id: pin_p21
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  - platform: pulse_counter
+    name: "H P24 BTN"
+    unit_of_measurement: "p/min"
+    pin:
+      number: P24
+      id: pin_p24
+      mode: INPUT_PULLUP
+    update_interval: 5s
+
+  # ---------- B. poll: tong so lan doi trang thai (luy ke tu luc boot) ----------
+  - platform: template
+    name: "S P0"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[0];'
+  - platform: template
+    name: "S P1"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[1];'
+  - platform: template
+    name: "S P10"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[2];'
+  - platform: template
+    name: "S P11"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[3];'
+  - platform: template
+    name: "S P21"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[4];'
+  - platform: template
+    name: "S P24"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[5];'
+  - platform: template
+    name: "S P23 CAL"
+    unit_of_measurement: "edges"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return (float) id(edges)[6];'
+
+  # ---------- C. tan so polling thuc te -> gioi han phat hien = PollRate/2 ----------
+  - platform: template
+    name: "Poll Rate"
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      static uint32_t lastn = 0, lastt = 0;
+      uint32_t n = id(pollln);
+      uint32_t t = millis();
+      float hz = lastt ? (float) (n - lastn) * 1000.0f / (float) (t - lastt) : 0.0f;
+      lastn = n;
+      lastt = t;
+      return hz;
+
+  # ---------- D. sensor nen ----------
+  - platform: uptime
+    name: Uptime
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+  - platform: debug
+    free:
+      name: Free Heap
+    block:
+      name: Largest Free Block
+    loop_time:
+      name: Loop Time
+
+switch:
+  # P23 = chan LED cua stock (netled1_pin:23). Ban nay dung no lam nguat phat xung test.
+  - platform: gpio
+    id: cal_sw
+    name: "Cal Pin P23"
+    internal: true
+    restore_mode: ALWAYS_OFF
+    pin:
+      number: P23
+      id: pin_p23
+      mode: OUTPUT
+
+  # 4 relay phai ON de tai co dong. KHONG inverted — ban production dung pin: P6/P7/P8/P26
+  # thuan va da verify ca 4 relay ON qua HTTP.
+  - platform: gpio
+    id: relay_1
+    name: "Relay 1"
+    pin: P6
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: relay_2
+    name: "Relay 2"
+    pin: P7
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: relay_3
+    name: "Relay 3"
+    pin: P8
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: gpio
+    id: relay_4
+    name: "Relay 4"
+    pin: P26
+    restore_mode: RESTORE_DEFAULT_ON

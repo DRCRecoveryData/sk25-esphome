@@ -1,0 +1,15 @@
+# ESPHome build cache / secrets / artefacts
+/.esphome/
+/secrets.yaml
+*.db
+
+# logs & scratch
+*.log
+compile_prod.log
+probe_build.log
+sk25_events.log
+__pycache__/
+*.pyc
+.pio/
+.pioenvs
+.pilibdeps

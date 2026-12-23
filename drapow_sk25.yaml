@@ -1,0 +1,282 @@
+#version 1
+# Drapow SK-25 / "LDNIO Power Strip" (CB2S / BK7231N) — bản sửa lỗi tự ngắt
+# Xây dựng trên đúng cấu hình gốc của thiết bị (ldnio_ref.yaml, đã đối chiếu entity
+# đang chạy trên 192.168.1.2: Relay 1-4, LED Status, Button Led, Reset Reason, Uptime,
+# Main Switch). Tên + id giữ nguyên để Home Assistant không mất entity.
+#
+# NGUYÊN NHÂN "TỰ NGẮT GIỮA CHỪNG" (đo trên máy thật 192.168.1.2, 16:04 ngày 23/12/2026)
+#   text_sensor "Reset Reason" = "SW Reboot" -> module TỰ khởi động lại bằng lệnh phần mềm,
+#   không phải sập nguồn: uptime tụt 1452s -> 79s, và lần trước đó ~660s -> 0.
+#   Chu kỳ KHÔNG đều (10 phút / 24 phút) => không phải đúng cái timer 15 phút, mà là một
+#   trong các đường App.reboot(): api.reboot_timeout (mặc định 900000ms, nguồn: api_server.h:345
+#   "No clients; rebooting"), wifi.reboot_timeout, hoặc crash -> reboot (BK7231 báo SW Reboot).
+#   Cấu hình gốc KHÔNG có restore_mode -> switch.gpio mặc định RESTORE_DEFAULT_OFF.
+#   => MỖI LẦN module reboot, cả 4 relay nhả ra và KHÔNG tự đóng lại. Đó chính là "tự ngắt".
+#
+# SỬA
+#   1. restore_mode: RESTORE_DEFAULT_ON (cả 4 relay) -> reboot/mất điện xong relay đóng lại
+#      ĐÚNG THEO trạng thái đã lưu trong flash: ổ nào đang ON thì tự ON lại, ổ nào anh tắt tay
+#      trong HA thì vẫn OFF. (Bản trước dùng ALWAYS_ON: mọi ổ bị ép ON lại sau mỗi lần reset.)
+#   2. api.reboot_timeout: 0s + wifi.reboot_timeout: 0s -> bỏ luôn đường tự reboot khi HA mất
+#   3. wifi.power_save_mode: none -> module không ngủ WiFi (kênh DFS 149, tránh rớt kết nối)
+#   4. web_server version 3 + UI rieng (css_include/js_include) -> giong het trang may loc
+#      192.168.1.16: may do dung <esp-app> + CDN + /0.css(11.7KB) + /0.js(16.5KB) tu viet.
+#      O day con sat hon: js_url "" -> khong tai www.js tu CDN, toan bo page nam trong flash
+#      (sk25_web.css + sk25_web.js), nen mo duoc ca khi module roi vao AP fallback.
+#      log: false van giu -> bo SSE log streaming (gai dung heap lon nhat tren BK7231).
+#      POST /update do platform "ota: web_server" dam nhiem (web_server_v1.cpp bi loc khi
+#      version != 1 — components/web_server/__init__.py: FILTER_SOURCE_FILES) nen flash_sk25.py
+#      van nap y nguyen, va ngay tren page cung nap duoc.
+#   5. sensor debug Free Heap / Largest Free Block / Loop Time -> nếu còn reboot, đọc 3 cái này
+#      là biết ngay do hết heap hay treo loop, khỏi đoán
+#   6. Bật/tắt relay so le 80ms trong script -> giảm xung dòng cuộn dây khi đóng cả 4 relay
+#   7. Giữ manual_ip 192.168.1.2 + fallback AP "Ldnio-Power-Strip" (pass $AP_PASS) +
+#      captive_portal -> cứu module qua web OTA nếu WiFi sai, không cần mở vỏ
+#      (máy này KHÔNG có COM/UART nên nạp sai là không có đường nạp lại)
+#
+# PIN ĐÃ XÁC MINH (theo YAML gốc của tác giả guide, khớp thiết bị đang chạy):
+#   Relay1=P6  Relay2=P7  Relay3=P8  Relay4(USB)=P26  Nút bấm=P24  LED=P23
+#   (P9 KHÔNG hợp lệ trên board cb2s — bảng pin LibreTiny chỉ cho P0,P1,P6,P7,P8,P10,P11,P21,P23,P24,P26)
+
+esphome:
+  name: "ldnio-power-strip"
+  friendly_name: LDNIO Power Strip
+  on_boot:
+    priority: -100
+    then:
+      - logger.log: "SK25 fix boot: reboot_timeout=0s, relays RESTORE_DEFAULT_ON, wifi power_save none"
+
+bk72xx:
+  board: cb2s
+
+logger:
+  level: DEBUG
+  baud_rate: 115200
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+  - platform: web_server
+    # giu duong nop qua web: POST /update van ton tai sau khi bo web_server version 1
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  power_save_mode: none
+  on_connect:
+    - logger.log: "WiFi connected"
+  on_disconnect:
+    - logger.log: "WiFi disconnected"
+  manual_ip:
+    static_ip: 192.168.1.2
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+  ap:
+    ssid: "Ldnio-Power-Strip"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  log: false          # bo log streaming/SSE log = gai dung heap lon nhat tren BK7231
+  css_url: ""         # khong tai CSS tu CDN
+  js_url: ""          # khong tai oi.esphome.io/v3/www.js -> page tu dau cuoi la cua minh
+  css_include: sk25_web.css   # he thong thiet ke "Vercel" (noc lai tu may loc 192.168.1.16)
+  js_include: sk25_web.js     # tu dung header/cards, doc /events, POST /switch|/button/...
+  # LUU Y: local: true khong the dung chung voi css/js_include — ESPHome phuc vu index
+  # dong goi san (server_index_v3.h) va bo qua the <link /0.css> + <script /0.js>, nen
+  # UI rieng khong chay. Chon phuong an nay: index nho + 2 asset nam trong flash,
+  # khong phụ thuộc CDN -> mo duoc ca khi module roi vao AP fallback.
+
+mdns:
+
+debug:
+  update_interval: 30s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: Reset Reason
+  - platform: libretiny
+    version:
+      name: LibreTiny Version
+  - platform: wifi_info
+    ip_address:
+      name: IP Address
+    ssid:
+      name: Connected SSID
+    bssid:
+      name: Connected BSSID
+
+sensor:
+  - platform: uptime
+    name: Uptime
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+  # 3 sensor nay de ket luan cai gi gay ra "SW Reboot" (OOM vs treo loop)
+  - platform: debug
+    free:
+      name: Free Heap
+    block:
+      name: Largest Free Block
+    loop_time:
+      name: Loop Time
+
+script:
+  - id: condition_toggle_script
+    mode: restart
+    then:
+      - if:
+          condition:
+            or:
+              - switch.is_on: switch_1
+              - switch.is_on: switch_2
+              - switch.is_on: switch_3
+              - switch.is_on: switch_4
+          then:
+            - switch.turn_off: switch_4
+            - delay: 80ms
+            - switch.turn_off: switch_3
+            - delay: 80ms
+            - switch.turn_off: switch_2
+            - delay: 80ms
+            - switch.turn_off: switch_1
+            - light.turn_off: button_led
+          else:
+            - switch.turn_on: switch_1
+            - delay: 80ms
+            - switch.turn_on: switch_2
+            - delay: 80ms
+            - switch.turn_on: switch_3
+            - delay: 80ms
+            - switch.turn_on: switch_4
+            - light.turn_on: button_led
+
+  - id: switch_turn_on
+    then:
+      - if:
+          condition:
+            - not:
+                script.is_running: condition_toggle_script
+            - or:
+                - switch.is_on: switch_1
+                - switch.is_on: switch_2
+                - switch.is_on: switch_3
+                - switch.is_on: switch_4
+          then:
+            - light.turn_on: button_led
+
+  - id: switch_turn_off
+    then:
+      - if:
+          condition:
+            - not:
+                script.is_running: condition_toggle_script
+            - switch.is_off: switch_1
+            - switch.is_off: switch_2
+            - switch.is_off: switch_3
+            - switch.is_off: switch_4
+          then:
+            - light.turn_off: button_led
+
+button:
+  - platform: restart
+    name: Restart
+
+  - platform: template
+    name: "Main Switch"
+    id: switch_all
+    on_press:
+      - script.execute: condition_toggle_script
+
+switch:
+  - platform: gpio
+    id: switch_1
+    name: Relay 1
+    pin: P6
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: switch_turn_on
+    on_turn_off:
+      - script.execute: switch_turn_off
+  - platform: gpio
+    id: switch_2
+    name: Relay 2
+    pin: P7
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: switch_turn_on
+    on_turn_off:
+      - script.execute: switch_turn_off
+  - platform: gpio
+    id: switch_3
+    name: Relay 3
+    pin: P8
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: switch_turn_on
+    on_turn_off:
+      - script.execute: switch_turn_off
+  - platform: gpio
+    id: switch_4
+    name: Relay 4
+    pin: P26
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: switch_turn_on
+    on_turn_off:
+      - script.execute: switch_turn_off
+
+binary_sensor:
+  - platform: gpio
+    id: binary_switch_all
+    pin:
+      number: P24
+      inverted: true
+      mode: INPUT_PULLUP
+    on_click:
+      - min_length: 50ms
+        max_length: 350ms
+        then:
+          - script.execute: condition_toggle_script
+      - min_length: 3s
+        max_length: 8s
+        then:
+          - switch.turn_on: switch_1
+          - delay: 80ms
+          - switch.turn_on: switch_2
+          - delay: 80ms
+          - switch.turn_on: switch_3
+          - delay: 80ms
+          - switch.turn_on: switch_4
+          - light.turn_on: button_led
+    internal: true
+
+  - platform: template
+    name: LED Status
+    id: led_status
+
+light:
+  - platform: status_led
+    name: "Button Led"
+    id: button_led
+    pin:
+      number: P23
+      inverted: false
+    on_turn_on:
+      - binary_sensor.template.publish:
+          id: led_status
+          state: ON
+    on_turn_off:
+      - binary_sensor.template.publish:
+          id: led_status
+          state: OFF
+    internal: true
